@@ -6,6 +6,7 @@ Leitura pública na página principal; publicação em ?admin (com senha).
 
 import datetime as dt
 import hmac
+import random
 import re
 import unicodedata
 
@@ -26,7 +27,7 @@ CATEGORIAS = ["Poesia", "Conto", "Crônica", "Prosa poética", "Outros"]
 NOVA_CAT = "+ Nova categoria…"
 
 st.set_page_config(page_title=TITULO_SITE, page_icon="✒️",
-                   layout="centered", initial_sidebar_state="collapsed")
+                   layout="centered", initial_sidebar_state="expanded")
 
 
 # ---------------------------------------------------------------- GitHub
@@ -112,6 +113,9 @@ def fmt_data(iso: str) -> str:
 
 
 def render_corpo(corpo: str):
+    # Verso começando com "-", "*", "1.", "#" ou ">" não vira lista/título.
+    corpo = re.sub(r"(?m)^(\s*)([-*+>](?=\s)|#(?=[#\s])|[-=*_](?=[-=*_\s]*$))", r"\1\\\2", corpo)
+    corpo = re.sub(r"(?m)^(\s*\d+)([.)])(\s)", r"\1\\\2\3", corpo)
     # Quebra simples vira quebra de verso; linha em branco separa estrofes.
     st.markdown(re.sub(r"(?<!\n)\n(?!\n)", "  \n", corpo))
 
@@ -123,9 +127,46 @@ def ir_para(**params):
 
 
 # ---------------------------------------------------------------- leitura
-def mostrar_texto(t):
-    if st.button("← Todos os textos"):
+def menu_lateral(textos, atual):
+    sb = st.sidebar
+    sb.markdown(f"## {TITULO_SITE}")
+    if AUTOR:
+        sb.caption(f"por {AUTOR}")
+    if sb.button("🎲 Poesia aleatória", use_container_width=True):
+        st.session_state.pop("sorteado", None)
         ir_para()
+
+    busca = sb.text_input("Buscar", placeholder="título ou trecho…").strip().lower()
+    lista = [t for t in textos
+             if not busca or busca in t["titulo"].lower() or busca in t["corpo"].lower()]
+    if busca:
+        sb.caption(f"{len(lista)} resultado(s)")
+
+    por_cat = {}
+    for t in lista:
+        por_cat.setdefault(t["categoria"], []).append(t)
+
+    for cat in sorted(por_cat):
+        aberto = bool(busca) or (atual is not None and atual["categoria"] == cat)
+        with sb.expander(f"{cat} ({len(por_cat[cat])})", expanded=aberto):
+            for t in sorted(por_cat[cat], key=lambda x: x["titulo"].lower()):
+                eh_atual = atual is not None and t["slug"] == atual["slug"]
+                if st.button(t["titulo"], key=f"menu_{t['slug']}",
+                             type="primary" if eh_atual else "tertiary",
+                             use_container_width=True):
+                    ir_para(t=t["slug"])
+
+
+def sortear(textos):
+    """Uma poesia aleatória por visita (fica fixa até pedir outra)."""
+    slugs = {t["slug"] for t in textos}
+    if st.session_state.get("sorteado") not in slugs:
+        poesias = [t for t in textos if t["categoria"].lower() == "poesia"] or textos
+        st.session_state.sorteado = random.choice(poesias)["slug"]
+    return next(t for t in textos if t["slug"] == st.session_state.sorteado)
+
+
+def mostrar_texto(t):
     st.title(t["titulo"])
     st.caption(f"{t['categoria']} · {fmt_data(t['data'])}" + (f" · {AUTOR}" if AUTOR else ""))
     st.divider()
@@ -136,40 +177,20 @@ def mostrar_texto(t):
 
 def pagina_leitura():
     textos = carregar_textos()
-
-    slug = st.query_params.get("t")
-    if slug:
-        t = next((x for x in textos if x["slug"] == slug), None)
-        if t:
-            mostrar_texto(t)
-            return
-        st.warning("Texto não encontrado.")
-
-    st.title(TITULO_SITE)
-    if AUTOR:
-        st.caption(f"por {AUTOR}")
-
     if not textos:
+        st.title(TITULO_SITE)
         st.info("Nenhum texto publicado ainda.")
         return
 
-    c1, c2 = st.columns([2, 1])
-    busca = c1.text_input("Buscar", placeholder="título ou trecho…").strip().lower()
-    cat = c2.selectbox("Categoria", ["Todas"] + sorted({t["categoria"] for t in textos}))
+    slug = st.query_params.get("t")
+    atual = next((x for x in textos if x["slug"] == slug), None) if slug else None
+    if slug and atual is None:
+        st.warning("Texto não encontrado — aqui vai uma poesia no lugar.")
+    if atual is None:
+        atual = sortear(textos)
 
-    lista = [t for t in textos
-             if (cat == "Todas" or t["categoria"] == cat)
-             and (not busca or busca in t["titulo"].lower() or busca in t["corpo"].lower())]
-    st.caption(f"{len(lista)} texto(s)")
-
-    for t in lista:
-        with st.container(border=True):
-            st.subheader(t["titulo"])
-            st.caption(f"{t['categoria']} · {fmt_data(t['data'])}")
-            previa = "\n".join(t["corpo"].splitlines()[:3])
-            render_corpo(previa + (" …" if len(t["corpo"].splitlines()) > 3 else ""))
-            if st.button("Ler", key=f"ler_{t['slug']}"):
-                ir_para(t=t["slug"])
+    menu_lateral(textos, atual)
+    mostrar_texto(atual)
 
 
 # ---------------------------------------------------------------- admin
