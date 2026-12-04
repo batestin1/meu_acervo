@@ -6,9 +6,12 @@ Leitura pública na página principal; publicação em ?admin (com senha).
 
 import datetime as dt
 import hmac
+import json
 import random
 import re
+import time
 import unicodedata
+import uuid
 
 import streamlit as st
 from github import Auth, Github, GithubException
@@ -22,6 +25,8 @@ GH = st.secrets["github"]
 REPO_NOME = GH["repo"]            # ex.: "seu-usuario/meus-textos"
 BRANCH = GH.get("branch", "main")
 PASTA = "textos"
+PASTA_COM = "comentarios"   # um .json por texto
+FUSO = dt.timezone(dt.timedelta(hours=-3))
 
 CATEGORIAS = ["Poesia", "Conto", "Crônica", "Prosa poética", "Outros"]
 NOVA_CAT = "+ Nova categoria…"
@@ -104,6 +109,56 @@ def excluir(t):
     carregar_textos.clear()
 
 
+# ---------------------------------------------------------------- comentários
+@st.cache_data(ttl=120, show_spinner=False)
+def carregar_comentarios(slug):
+    try:
+        f = repo().get_contents(f"{PASTA_COM}/{slug}.json", ref=BRANCH)
+        return json.loads(f.decoded_content.decode("utf-8")), f.sha
+    except GithubException as e:
+        if e.status == 404:
+            return [], None
+        raise
+
+
+def _alterar_comentarios(slug, mudar, msg):
+    """Lê o arquivo mais recente, aplica a mudança e grava (tenta 2x se colidir)."""
+    path = f"{PASTA_COM}/{slug}.json"
+    for tentativa in range(2):
+        carregar_comentarios.clear()
+        lista, sha = carregar_comentarios(slug)
+        nova = mudar(list(lista))
+        conteudo = json.dumps(nova, ensure_ascii=False, indent=1)
+        try:
+            if sha:
+                repo().update_file(path, msg, conteudo, sha, branch=BRANCH)
+            else:
+                repo().create_file(path, msg, conteudo, branch=BRANCH)
+            break
+        except GithubException as e:
+            if tentativa == 0 and e.status in (409, 422):
+                continue
+            raise
+    carregar_comentarios.clear()
+
+
+def adicionar_comentario(slug, nome, texto):
+    novo = {"id": uuid.uuid4().hex[:8], "nome": nome, "texto": texto,
+            "data": dt.datetime.now(FUSO).strftime("%Y-%m-%d %H:%M")}
+    _alterar_comentarios(slug, lambda l: l + [novo], f"Comentário em {slug}")
+
+
+def remover_comentario(slug, cid):
+    _alterar_comentarios(slug, lambda l: [c for c in l if c["id"] != cid],
+                         f"Remove comentário em {slug}")
+
+
+def escapar(s: str) -> str:
+    """Texto do visitante aparece literal (sem links/markdown)."""
+    s = re.sub(r"([\\`*_{}\[\]()#+\-.!|>~<])", r"\\\1", s)
+    return s.replace("\n", "  \n")
+
+
 # ---------------------------------------------------------------- helpers
 def fmt_data(iso: str) -> str:
     try:
@@ -173,6 +228,53 @@ def mostrar_texto(t):
     render_corpo(t["corpo"])
     st.divider()
     st.caption("Para compartilhar, copie o endereço desta página.")
+    secao_comentarios(t)
+
+
+def secao_comentarios(t):
+    slug = t["slug"]
+    lista, _ = carregar_comentarios(slug)
+    st.subheader(f"Comentários ({len(lista)})" if lista else "Comentários")
+
+    if msg := st.session_state.pop("aviso_com", None):
+        st.success(msg)
+
+    for c in lista:
+        with st.container(border=True):
+            st.caption(f"**{escapar(c['nome'])}** · {fmt_data(c['data'][:10])} {c['data'][11:]}")
+            st.markdown(escapar(c["texto"]))
+    if not lista:
+        st.caption("Ninguém comentou ainda. Seja o primeiro!")
+
+    # conta anti-robô (muda a cada envio)
+    v = st.session_state.get("versao_com", 0)
+    if "conta" not in st.session_state:
+        st.session_state.conta = (random.randint(1, 9), random.randint(1, 9))
+    a, b = st.session_state.conta
+
+    with st.form(f"com_{slug}_{v}"):
+        st.markdown("**Deixe seu comentário**")
+        nome = st.text_input("Seu nome", max_chars=60)
+        texto = st.text_area("Comentário", max_chars=1000, height=120)
+        resp = st.text_input(f"Anti-robô: quanto é {a} + {b}?", max_chars=3)
+        enviar = st.form_submit_button("Comentar", type="primary")
+
+    if enviar:
+        ultimo = st.session_state.get("ultimo_com", 0)
+        if not nome.strip() or not texto.strip():
+            st.error("Preencha nome e comentário.")
+        elif resp.strip() != str(a + b):
+            st.error("Resposta da conta incorreta.")
+        elif time.time() - ultimo < 30:
+            st.warning("Aguarde alguns segundos antes de comentar de novo.")
+        else:
+            with st.spinner("Enviando…"):
+                adicionar_comentario(slug, " ".join(nome.split()), texto.strip())
+            st.session_state.ultimo_com = time.time()
+            st.session_state.versao_com = v + 1
+            st.session_state.pop("conta", None)
+            st.session_state.aviso_com = "Comentário publicado. Obrigado!"
+            st.rerun()
 
 
 def pagina_leitura():
@@ -291,9 +393,22 @@ def pagina_admin():
                 st.session_state.aviso = "Texto excluído."
                 st.rerun()
 
+        st.divider()
+        coms, _ = carregar_comentarios(t["slug"])
+        st.markdown(f"**Comentários deste texto ({len(coms)})**")
+        for c in coms:
+            col1, col2 = st.columns([5, 1])
+            col1.markdown(f"**{escapar(c['nome'])}** · {c['data']}  \n{escapar(c['texto'])}")
+            if col2.button("Apagar", key=f"delcom_{c['id']}"):
+                with st.spinner("Apagando…"):
+                    remover_comentario(t["slug"], c["id"])
+                st.session_state.aviso = "Comentário apagado."
+                st.rerun()
+
     st.divider()
     if st.button("Recarregar textos do GitHub"):
         carregar_textos.clear()
+        carregar_comentarios.clear()
         st.rerun()
 
 
